@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Игра по сортировке мусора</title>
+  <style>
+    /* Располагаем холст на всю доступную площадь. */
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #eef7ff;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      touch-action: none; /* Важно для мультитач-устройств, включая интерактивные доски */
+      background-size: cover;
+      background-position: center;
+    }
+
+    /* Панель статистики */
+    #status {
+      position: absolute;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(255, 255, 255, 0.8);
+      border-radius: 8px;
+      padding: 10px 20px;
+      font-family: sans-serif;
+      font-size: 1.2em;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="status"></div>
+  <canvas id="gameCanvas"></canvas>
+  <!-- Аудиофайл для победы. Поместите win.mp3 рядом с этим файлом или измените src -->
+  <audio id="winSound" src="win.mp3" preload="auto"></audio>
+  <!-- Оверлей для сообщений о победе и конце игры -->
+  <div id="overlay" style="display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); color: #fff; font-family: sans-serif; z-index: 10; align-items: center; justify-content: center; text-align: center; flex-direction: column;"></div>
+
+  <script>
+    /**
+     * Простая игра сортировки мусора для интерактивной доски.
+     * 
+     * В игре на заднем плане находится изображение пруда. Внутри холста
+     * появляются объекты мусора (представлены цветными кружками), которые
+     * «плавают» по воде. Задача игрока – перетаскивать мусор в
+     * соответствующие контейнеры. Контейнеры расположены в нижней части
+     * экрана и обозначены цветами и названиями категорий (пластик, стекло,
+     * металл и бумага).
+     * 
+     * Код использует PointerEvents для обеспечения мультитач-взаимодействия,
+     * что позволяет игре работать на интерактивных досках и планшетах. При
+     * касании элемента мусора его можно перемещать, а при отпускании
+     * проверяется, попал ли он в соответствующий контейнер. При успешной
+     * сортировке элемент исчезает, и игрок получает очки.
+     */
+
+    (function () {
+      const canvas = document.getElementById('gameCanvas');
+      const statusBar = document.getElementById('status');
+      const winSound = document.getElementById('winSound');
+      const overlay = document.getElementById('overlay');
+      const ctx = canvas.getContext('2d');
+
+      // Размер холста подстраиваем под размер окна
+      function resizeCanvas() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+      }
+      window.addEventListener('resize', resizeCanvas);
+      resizeCanvas();
+
+      // Фон – изображение пруда. Здесь используется ссылка на публичную
+      // фотографию из Unsplash. Вы можете заменить этот URL своим файлом,
+      // расположенным локально (например, pond.jpg рядом с этим html).
+      const backgroundImage = new Image();
+      // Более живописный пруд. При желании замените ссылку на своё изображение.
+      backgroundImage.src = 'background.jpg';
+      let backgroundLoaded = false;
+      backgroundImage.onload = () => {
+        backgroundLoaded = true;
+      };
+
+      // Цвета категорий и соответствующие контейнеры
+      // Цвета взяты из пожеланий пользователя:
+      // Пластик – оранжевый (238,129,50) => #ee8132
+      // Бумага – синий (50,89,199) => #3259c7
+      // Стекло – зелёный (88,173,83) => #58ad53
+      // Металл – жёлтый (244,183,63) => #f4b73f
+      const categories = [
+        // icon больше не используется — изображения мусора задаются через trashImages.
+        { type: 'plastik', color: '#ee8132', label: 'Пластик' },
+        { type: 'bumaga',  color: '#3259c7', label: 'Бумага'  },
+        { type: 'steklo',  color: '#58ad53', label: 'Стекло'  },
+        { type: 'metall',  color: '#f4b73f', label: 'Металл'  }
+      ];
+
+      // Предзагрузка изображений мусорок (контейнеров). Названия файлов
+      // должны соответствовать типу категории.
+      const binImages = {
+        plastik: new Image(),
+        steklo: new Image(),
+        metall: new Image(),
+        bumaga: new Image()
+      };
+      binImages.plastik.src = 'plastic.png';
+      binImages.steklo.src = 'glass.png';
+      binImages.metall.src = 'metal.png';
+      binImages.bumaga.src = 'paper.png';
+
+      // Предзагрузка изображений для предметов мусора (кружков).
+      // Файлы trash1.png, trash2.png, trash3.png, trash4.png должны быть рядом с этим HTML.
+      const trashImages = {
+        plastik: new Image(),
+        bumaga: new Image(),
+        steklo: new Image(),
+        metall: new Image()
+      };
+      trashImages.plastik.src = 'trash1.png';
+      trashImages.bumaga.src  = 'trash2.png';
+      trashImages.steklo.src  = 'trash3.png';
+      trashImages.metall.src  = 'trash4.png';
+
+      // Настройки контейнеров
+      let bins = [];
+
+      // Плавающий мусор – массив объектов со свойствами позиции,
+      // скорости, радиуса и типа.
+      let items = [];
+
+      // Карта активных касаний: pointerId → { itemIndex, offsetX, offsetY }
+      const activeTouches = new Map();
+
+      // Счёт
+      let score = 0;
+
+      // Таймер (в секундах)
+      let timeLeft = 60;
+      let timerInterval;
+
+      // Переменная для отображения предупреждений
+      let warningMessage = '';
+      let warningTimer = 0;
+
+      // Флаг, что игра окончена (победа или время вышло)
+      let gameEnded = false;
+
+      // Генерация мусора (можно увеличить количество или добавить новые типы)
+      function generateItems() {
+        items = [];
+        categories.forEach(cat => {
+          // Случайное количество предметов для каждой категории (2–5)
+          const count = Math.floor(Math.random() * 4) + 2;
+          for (let i = 0; i < count; i++) {
+            items.push({
+              x: Math.random() * (canvas.width - 100) + 50,
+              y: Math.random() * (canvas.height * 0.5) + 50,
+              vx: (Math.random() * 0.6 - 0.3),
+              vy: (Math.random() * 0.6 - 0.3),
+              radius: 42, // фиксированный размер для более аккуратного отображения
+              type: cat.type,
+              color: cat.color,
+              // изображение для кружка (предварительно загруженное)
+              img: trashImages[cat.type]
+            });
+          }
+        });
+      }
+
+      // Расстановка контейнеров (bins) внизу экрана
+      function createBins() {
+        bins = [];
+        const margin = 20;
+        const binWidth = (canvas.width - margin * (categories.length + 1)) / categories.length;
+        const binHeight = Math.max(230, Math.floor(canvas.height * 0.26));
+        categories.forEach((cat, index) => {
+          const x = margin + index * (binWidth + margin);
+          const y = canvas.height - binHeight - margin;
+        bins.push({
+            x,
+            y,
+            width: binWidth,
+            height: binHeight,
+            color: cat.color,
+            type: cat.type,
+            label: cat.label,
+            img: binImages[cat.type]
+          });
+        });
+      }
+
+      // Первичная настройка
+      generateItems();
+      createBins();
+
+      // Обновляем позиции мусора
+      function update(delta) {
+        items.forEach(item => {
+          // Плавное движение
+          item.x += item.vx * delta;
+          item.y += item.vy * delta;
+          // Отражение от краёв экрана (границы воды)
+          if (item.x - item.radius < 0 || item.x + item.radius > canvas.width) {
+            item.vx *= -1;
+          }
+          // Отражение от верхней границы
+          if (item.y - item.radius < 0) {
+            item.vy *= -1;
+            item.y = item.radius;
+          }
+          // Нижняя граница – верх контейнеров. Если контейнеры ещё не созданы, используем 70% высоты холста.
+          const binTop = bins.length > 0 ? bins[0].y : canvas.height * 0.7;
+          // Отскакиваем от верхней линии контейнеров только если предмет не находится в процессе перетаскивания
+          if (!item.dragging && item.y + item.radius > binTop) {
+            item.vy *= -1;
+            item.y = binTop - item.radius;
+          }
+        });
+      }
+
+      // Основная функция отрисовки
+      function draw() {
+        // Фоновое изображение пруда
+        if (backgroundLoaded) {
+          ctx.drawImage(backgroundImage, 0, 0, canvas.width, canvas.height);
+        } else {
+          ctx.fillStyle = '#a3d5d3';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        // Рисуем мусор (кружки) с изображениями
+        items.forEach(item => {
+          // Подложка (цветной круг) и обводка
+          ctx.beginPath();
+          ctx.arc(item.x, item.y, item.radius, 0, Math.PI * 2);
+          ctx.fillStyle = item.color;
+          ctx.fill();
+          ctx.strokeStyle = '#333';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          // Внутреннее изображение (если загружено)
+          if (item.img && item.img.complete) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(item.x, item.y, item.radius * 0.8, 0, Math.PI * 2);
+            ctx.clip();
+            // Подбираем размеры изображения, чтобы вписать его в кружок с сохранением пропорций
+            const ar = (item.img.naturalWidth && item.img.naturalHeight) ? item.img.naturalWidth / item.img.naturalHeight : 1;
+            let drawW = item.radius * 2 * 0.8;
+            let drawH = drawW;
+            if (drawW / drawH > ar) {
+              drawW = drawH * ar;
+            } else {
+              drawH = drawW / ar;
+            }
+            const dx = item.x - drawW / 2;
+            const dy = item.y - drawH / 2;
+            ctx.drawImage(item.img, dx, dy, drawW, drawH);
+            ctx.restore();
+          }
+        });
+
+        // Рисуем контейнеры и подписи
+        const labelHeight = 28;
+        bins.forEach(bin => {
+          const img = bin.img;
+          // Рисуем картинку контейнера на всю высоту
+          if (img && img.complete) {
+            ctx.drawImage(img, bin.x, bin.y, bin.width, bin.height);
+          } else {
+            // Запасной цветной фон, если картинка ещё не загружена
+            ctx.fillStyle = bin.color;
+            ctx.fillRect(bin.x, bin.y, bin.width, bin.height);
+          }
+          // Полупрозрачная тёмная полоска под подписью для лучшей читаемости
+          ctx.fillStyle = 'rgba(0,0,0,0.5)';
+          ctx.fillRect(bin.x, bin.y + bin.height - labelHeight, bin.width, labelHeight);
+          // Подпись белым цветом
+          ctx.fillStyle = '#fff';
+          ctx.font = 'bold 18px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(bin.label, bin.x + bin.width / 2, bin.y + bin.height - labelHeight / 2);
+        });
+      }
+
+      // Отрисовка кадра и обновление состояния
+      let lastTime = 0;
+      function gameLoop(time) {
+        const delta = (time - lastTime) / 16.66; // 60 FPS базовая частота
+        lastTime = time;
+        if (!gameEnded) {
+          update(delta);
+          draw();
+          // Отображаем предупреждение, если есть
+          if (warningTimer > 0) {
+            ctx.font = 'bold 32px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#ff3333';
+            ctx.fillText(warningMessage, canvas.width / 2, canvas.height * 0.1);
+            warningTimer--;
+          }
+        }
+        requestAnimationFrame(gameLoop);
+      }
+      requestAnimationFrame(gameLoop);
+
+      // Обновление текста статистики
+      function updateStatus() {
+        const remaining = items.length;
+        statusBar.textContent = `Отсортировано: ${score} | Осталось предметов: ${remaining} | Время: ${timeLeft} сек`;
+      }
+      updateStatus();
+
+      // Проверяем попадание мусора в контейнер
+      function checkBinHit(item) {
+        for (const bin of bins) {
+          if (
+            item.x > bin.x &&
+            item.x < bin.x + bin.width &&
+            item.y > bin.y &&
+            item.y < bin.y + bin.height
+          ) {
+            return bin;
+          }
+        }
+        return null;
+      }
+
+      // Начало перетаскивания мусора
+      function handlePointerDown(e) {
+        const x = e.clientX;
+        const y = e.clientY;
+        // Ищем мусор, на который нажали. Обход снизу, чтобы "схватить" верхний объект
+        for (let i = items.length - 1; i >= 0; i--) {
+          const item = items[i];
+          const dx = x - item.x;
+          const dy = y - item.y;
+          if (Math.sqrt(dx * dx + dy * dy) <= item.radius) {
+            // Сохраняем смещение касания от центра предмета, чтобы не прыгал
+            activeTouches.set(e.pointerId, {
+              index: i,
+              offsetX: dx,
+              offsetY: dy
+            });
+            // Помечаем предмет как перетаскиваемый, чтобы отключить отскок от контейнеров
+            item.dragging = true;
+            break;
+          }
+        }
+      }
+
+      // Перемещение мусора
+      function handlePointerMove(e) {
+        const touch = activeTouches.get(e.pointerId);
+        if (touch) {
+          const item = items[touch.index];
+          item.x = e.clientX - touch.offsetX;
+          item.y = e.clientY - touch.offsetY;
+        }
+      }
+
+      // Завершение перетаскивания
+      function handlePointerUp(e) {
+        const touch = activeTouches.get(e.pointerId);
+        if (touch) {
+          const item = items[touch.index];
+          // Снимаем флаг перетаскивания
+          if (item) item.dragging = false;
+          // Проверяем попадание в контейнер
+          const bin = checkBinHit(item);
+          if (bin && bin.type === item.type) {
+            // Удаляем предмет из списка и увеличиваем счёт
+            items.splice(touch.index, 1);
+            score++;
+            updateStatus();
+          } else if (bin && bin.type !== item.type) {
+            // Если не совпало – предупреждаем и возвращаем предмет
+            warningMessage = 'Нужно выбрать другой контейнер!';
+            warningTimer = 120; // сообщение отображается ~2 секунды (120 кадров)
+            // Случайная скорость для возвращения
+            item.vx = (Math.random() * 0.6 - 0.3);
+            item.vy = (Math.random() * 0.6 - 0.3);
+          }
+          activeTouches.delete(e.pointerId);
+          // Победа: все предметы отсортированы
+          if (items.length === 0 && !gameEnded) {
+            gameEnded = true;
+            // Останавливаем таймер
+            clearInterval(timerInterval);
+            updateStatus();
+            // Показываем оверлей
+            overlay.style.display = 'flex';
+            overlay.innerHTML = `\
+              <div style="background: rgba(255,255,255,0.9); padding: 20px; border-radius: 10px; max-width: 80%;">
+                <h1 style="color:#333;">Поздравляем!</h1>
+                <p style="color:#333;">Вы очистили пруд и правильно отсортировали весь мусор.</p>
+                <button id="playAgainBtn" style="font-size:20px;padding:10px 20px;border:none;border-radius:5px;background:#4CAF50;color:#fff;cursor:pointer;">Сыграть ещё раз</button>
+              </div>
+            `;
+            // Воспроизводим звуковой сигнал победы
+            if (winSound) {
+              winSound.currentTime = 0;
+              winSound.play().catch(() => {/* браузер может блокировать */});
+            }
+            // Повесить обработчик на кнопку
+            setTimeout(() => {
+              const btn = document.getElementById('playAgainBtn');
+              if (btn) {
+                btn.onclick = startNewGame;
+              }
+            }, 100);
+          }
+        }
+      }
+
+      function handlePointerCancel(e) {
+        // При отмене касания снимаем флаг перетаскивания для предмета
+        const touch = activeTouches.get(e.pointerId);
+        if (touch) {
+          const item = items[touch.index];
+          if (item) item.dragging = false;
+        }
+        activeTouches.delete(e.pointerId);
+      }
+
+      // Навешиваем обработчики событий
+      canvas.addEventListener('pointerdown', handlePointerDown);
+      canvas.addEventListener('pointermove', handlePointerMove);
+      canvas.addEventListener('pointerup', handlePointerUp);
+      canvas.addEventListener('pointercancel', handlePointerCancel);
+
+      // Перезапуск игры по двойному клику: всё начинается заново
+      window.addEventListener('contextmenu', (e) => e.preventDefault());
+      window.addEventListener('dblclick', startNewGame);
+
+      // Функция запуска новой игры
+      function startNewGame() {
+        // Скрываем оверлей, если он показан
+        overlay.style.display = 'none';
+        gameEnded = false;
+        score = 0;
+        timeLeft = 60;
+        generateItems();
+        createBins();
+        updateStatus();
+        // Запускаем таймер
+        clearInterval(timerInterval);
+        timerInterval = setInterval(() => {
+          if (!gameEnded) {
+            timeLeft--;
+            if (timeLeft <= 0) {
+              timeLeft = 0;
+              gameEnded = true;
+              clearInterval(timerInterval);
+              overlay.style.display = 'flex';
+              overlay.innerHTML = `\
+                <div style="background: rgba(255,255,255,0.9); padding: 20px; border-radius: 10px; max-width: 80%;">
+                  <h1 style="color:#333;">Время вышло!</h1>
+                  <p style="color:#333;">Вы не успели отсортировать весь мусор. Попробуйте ещё раз!</p>
+                  <button id="playAgainBtn" style="font-size:20px;padding:10px 20px;border:none;border-radius:5px;background:#f44336;color:#fff;cursor:pointer;">Сыграть ещё раз</button>
+                </div>
+              `;
+              setTimeout(() => {
+                const btn = document.getElementById('playAgainBtn');
+                if (btn) btn.onclick = startNewGame;
+              }, 100);
+            }
+            updateStatus();
+          }
+        }, 1000);
+      }
+
+      // Запускаем игру при загрузке
+      startNewGame();
+    })();
+  </script>
+</body>
+</html>
